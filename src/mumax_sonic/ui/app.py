@@ -10,6 +10,7 @@ from tkinter import ttk, filedialog
 from ..attention import Attention
 from ..mapping import map_sample_with_report
 from ..model import SonicScene, MAX_SOURCE_BUDGET
+from .viewport import fit_window, scroll_panel
 from .coverage import selection_summary
 from ..session import Transport
 from ..reporting import report_json
@@ -148,8 +149,7 @@ class SonicApp:
         # Keep the full control panel visible even with Windows desktop scaling.
         w.tk.call("tk", "scaling", 96 / 72)
         w.title("MuMax-Sonic · 场观察与空间听觉")
-        w.geometry("1180x900")
-        w.minsize(960, 700)
+        fit_window(w, 1180, 980)
         w.configure(bg=BG)
         style = ttk.Style(w)
         style.theme_use("clam")
@@ -168,7 +168,7 @@ class SonicApp:
         style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
 
         shell = ttk.Frame(w, padding=14)
-        shell.pack(fill="both", expand=True)
+        shell.pack(fill="x")
         ttk.Label(shell, text="MuMax-Sonic", style="Title.TLabel").pack(anchor="w")
         ttk.Label(shell, textvariable=self.subtitle, style="Muted.TLabel").pack(anchor="w", pady=(2, 8))
 
@@ -180,16 +180,24 @@ class SonicApp:
         self.replay_entry.pack(side="left", padx=8)
         self.demo_entry = ttk.Button(entries, text="试用示例", command=self.try_demo)
         self.demo_entry.pack(side="left")
-        ttk.Label(entries, text="三个入口均不会自动开启声音", style="Muted.TLabel").pack(side="left", padx=14)
+        self.preview_timer = None
+        self.preview_button = ttk.Button(entries, text="试听 5 秒", command=self.preview)
+        self.preview_button.pack(side="left", padx=8)
+        if self.no_audio:
+            self.preview_button.state(['disabled'])
+        self.scenario.trace_add('write', self._cancel_preview)
 
         status_row = ttk.Frame(shell)
         status_row.pack(fill="x", pady=(0, 8))
-        ttk.Label(status_row, textvariable=self.task_status, style="Status.TLabel", wraplength=410).pack(side="left")
-        ttk.Label(status_row, textvariable=self.data_state, style="Status.TLabel").pack(side="left", padx=18)
-        ttk.Label(status_row, textvariable=self.audio_state, style="Status.TLabel").pack(side="left", padx=(0, 12))
         self.audio_button = ttk.Button(status_row, text="开启声音", command=self.toggle_audio)
         self.audio_button.pack(side="right")
+        ttk.Label(status_row, textvariable=self.audio_state, style="Status.TLabel").pack(side="right", padx=8)
+        ttk.Label(status_row, textvariable=self.data_state, style="Status.TLabel").pack(side="left")
+        task = ttk.Entry(shell, textvariable=self.task_status, state='readonly')
+        task.pack(fill='x')
+        self.task_entry = task
 
+        shell = scroll_panel(w)
         mode_row = ttk.Frame(shell)
         mode_row.pack(fill="x", pady=(0, 5))
         ttk.Label(mode_row, text="场景").pack(side="left", padx=(0, 8))
@@ -292,8 +300,33 @@ class SonicApp:
         self._sync_mode_controls()
         self._sync_audio_control()
 
+    def _cancel_preview(self, *_):
+        if self.preview_timer is not None:
+            self.mute()
+
+    def preview(self):
+        """Use the normal mapping and device path for a bounded synthetic scene."""
+        if self.preview_timer is not None:
+            self.mute()
+            return
+        if self.no_audio or self.opening:
+            return
+        if self.audio_ready:
+            self.mute()
+        self.scenario.set(SCENARIOS['signed_pair'])
+        self.reset()
+        self.mode.set('both')
+        self.master.set(min(self.master.get(), 0.04))
+        self.transport.playing = True
+        self.play_button.configure(text="暂停")
+        self.preview_button.configure(text="停止试听")
+        self.preview_timer = self.window.after(5000, self.mute)
+        self.open_audio()
+
     def try_demo(self):
         """Load a no-GPU analytic example without opening an audio device."""
+        if self.audio_ready or self.opening:
+            self.mute()
         self.scenario.set(FIELD_SCENARIOS['field:skyrmion'])
         self.reset()
         self.status.set('已载入解析拓扑示例 · 点击“开启声音”后才会出声')
@@ -384,7 +417,7 @@ class SonicApp:
         if scenario == 'live':
             source = self._external_live_source
             directory = getattr(source, 'directory', None)
-            identity = Path(directory).name if directory is not None else (
+            identity = str(directory) if directory is not None else (
                 self.live_path.name if self.live_path is not None else '未命名数据源')
             task = f'当前任务：实时 · {identity}'
         elif scenario == 'replay':
@@ -392,7 +425,9 @@ class SonicApp:
             task = f'当前任务：回放 · {identity}'
         else:
             task = f'当前任务：{self.scenario.get()}'
-        self.task_status.set(task)
+        if task != self.task_status.get():
+            self.task_status.set(task)
+            self.task_entry.xview_moveto(1)
         if self.live_snapshot and scenario == 'live' and self.live_snapshot.get('state') == 'finished':
             state = '已结束'
         else:
@@ -440,6 +475,12 @@ class SonicApp:
         threading.Thread(target=work, name="sonic-device-open", daemon=True).start()
 
     def mute(self):
+        if self.preview_timer is not None:
+            self.window.after_cancel(self.preview_timer)
+            self.preview_timer = None
+            self.transport.playing = False
+            self.play_button.configure(text="播放")
+            self.preview_button.configure(text="试听 5 秒")
         self._mute_requested = True
         self.audio_ready = False
         if self.engine and not self.opening:
@@ -635,9 +676,12 @@ class SonicApp:
         self._external_live_source = self.live_follower = source
         self.live_stale_s = source.config.stale_after_s
         self._live_settings = ('direct', id(source), source.config)
-        self._labels['实时 · 直接采样'] = 'live'
+        self._labels = {k: v for k, v in self._labels.items() if v != 'live'}
+        directory = getattr(source, 'directory', None)
+        label = f'实时 · {Path(directory).name}' if directory else '实时 · 直接采样'
+        self._labels[label] = 'live'
         self.scenario_combo.configure(values=list(self._labels))
-        self.scenario.set('实时 · 直接采样')
+        self.scenario.set(label)
         self.replay_recipe.set({'activity': '活动', 'band': '频带'}.get(source.config.recipe, '拓扑'))
         self.transport.playing = False
         self._aggregation_base = None
@@ -772,6 +816,8 @@ class SonicApp:
             self._open_result = None
             self.opening = False
             self.audio_ready = ok and not self._mute_requested
+            if not ok:
+                self._cancel_preview()
             self.status.set(("已静音" if self._mute_requested else "声音已开启") if ok else f"无法开启声音：{error}")
         scenario = self._labels[self.scenario.get()]
         self._sync_mode_controls()
@@ -856,7 +902,12 @@ class SonicApp:
         unsigned = is_activity or is_band
         for button in self.sign_buttons:
             button.state(['disabled'] if unsigned else ['!disabled'])
-        mapped = map_sample_with_report(self.sample, attention, budget=self.source_budget.get(), mode='both' if unsigned else self.mode.get(), master_gain=self.master.get(), audible=self.transport.audible,
+        gain = self.master.get()
+        if self.preview_timer is not None:
+            gain = min(gain, 0.04)
+        mapped = map_sample_with_report(self.sample, attention, budget=self.source_budget.get(),
+                                mode='both' if unsigned else self.mode.get(), master_gain=gain,
+                                audible=self.transport.audible,
                                 strength_reference=self.activity_reference if is_activity else (self.band_reference if is_band else 1.0))
         self.scene = mapped.scene
         self.selection_report = mapped.report
@@ -872,6 +923,7 @@ class SonicApp:
                     self._last_diag = now
             except Exception as exc:
                 self.audio_ready = False
+                self._cancel_preview()
                 self.status.set(f"音频故障：{exc} · 请点击“开启声音”重试")
         self.time_label.set(f"t = {self.transport.sim_time_s*1e9:.2f} ns · {self.transport.playback_rate:g}×")
         self.data_note.set('倍速只改变浏览速度；最大间隔只用于活动配方，留空不推断采样间隔。')
@@ -958,6 +1010,7 @@ class SonicApp:
             Path(filename).write_text(report_json(payload), encoding="utf-8")
 
     def close(self):
+        self._cancel_preview()
         self.closing = True
         if self.attachment_dialog is not None and not self.attachment_dialog.closed:
             self.attachment_dialog.close()

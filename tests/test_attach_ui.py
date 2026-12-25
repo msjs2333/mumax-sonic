@@ -150,3 +150,94 @@ def test_polling_attachment_recipe_change_restarts_session_at_same_directory(app
     assert snapshot["state"] == "waiting"
     assert app._mute_requested is True
     assert app.engine is None
+
+
+def test_refresh_tracks_directory_not_row_and_respects_manual_input(app, tmp_path, monkeypatch):
+    from mumax_sonic.ui.attach import AttachmentDialog
+    from mumax_sonic.sources.discovery import DiscoveryResult, SimulationCandidate
+
+    monkeypatch.setattr(AttachmentDialog, 'scan', lambda self: None)
+    app.open_attachment()
+    dialog = app.attachment_dialog
+
+    def refresh(*names):
+        dialog.window.after_cancel(dialog.timer)
+        rows = tuple(SimulationCandidate(tmp_path / name, pids=(), evidence='') for name in names)
+        dialog.result = DiscoveryResult(rows, ())
+        dialog.poll()
+        dialog.window.update()
+
+    refresh('a.out', 'b.out')
+    dialog.list.selection_set('1')
+    dialog.window.update()
+    refresh('b.out', 'a.out')
+    assert dialog.list.selection() == ('0',)
+    assert dialog.directory.get() == str(tmp_path / 'b.out')
+    dialog.directory.set('manual.out')
+    refresh('a.out', 'b.out')
+    assert not dialog.list.selection()
+    assert dialog.directory.get() == 'manual.out'
+
+
+def test_custom_pattern_reads_only_selected_frames_and_switches_tasks(app, tmp_path, monkeypatch):
+    from mumax_sonic.ui.attach import AttachmentDialog
+    from test_nondynamic_attachment import _snapshot_file, _wait_for
+
+    monkeypatch.setattr(AttachmentDialog, 'scan', lambda self: None)
+    for index in (1, 2):
+        output = tmp_path / str(index) / 'run.out'
+        _snapshot_file(output, index)
+        _snapshot_file(output, 99, prefix='m')
+        original = {p: p.read_bytes() for p in output.iterdir()}
+        app.open_attachment(directory=output, all_material=True, time_kind='relaxation')
+        dialog = app.attachment_dialog
+        dialog.pattern.set('../*.ovf')
+        dialog.attach()
+        assert not dialog.closed
+        dialog.pattern.set('relax*.ovf')
+        dialog.attach()
+        snapshot = _wait_for(app.live_follower, lambda s: s['state'] == 'current')
+        assert snapshot['view'].field.sequence == index
+        app._tick()
+        assert str(output) in app.task_status.get()
+        assert 'run.out' in app.scenario.get()
+        assert not app.audio_ready
+        assert original == {p: p.read_bytes() for p in output.iterdir()}
+
+
+def test_small_window_keeps_actions_visible_and_details_scrollable(app):
+    app.window.deiconify()
+    app.window.geometry('600x400')
+    app.window.update()
+    for button in [app.attach_entry, app.replay_entry, app.demo_entry, app.preview_button, app.audio_button]:
+        assert button.winfo_ismapped()
+        assert button.winfo_rootx() - app.window.winfo_rootx() + button.winfo_width() <= 600
+        assert button.winfo_rooty() - app.window.winfo_rooty() + button.winfo_height() <= 400
+    app.device_combo.focus_force()
+    app.window.update()
+    assert 0 <= app.device_combo.winfo_rooty() - app.window.winfo_rooty() < 400
+    app.window.geometry('1100x800')
+    app.window.update()
+    assert app.audio_button.winfo_ismapped()
+
+
+def test_preview_stops_on_request_timeout_or_scene_change(app, monkeypatch):
+    scenes, stops = [], []
+    app.engine = SimpleNamespace(update=scenes.append, stop=lambda: stops.append(True),
+                                 close=lambda: None, diagnostics=lambda: {})
+    monkeypatch.setattr(app, 'open_audio', lambda: setattr(app, 'audio_ready', True))
+    assert not app.audio_ready
+    for action in ('stop', 'timer', 'switch'):
+        app.preview_button.invoke()
+        app._tick()
+        assert 0 < app.master.get() <= 0.04
+        assert any(source.gain > 0 for source in scenes[-1].sources)
+        if action == 'stop':
+            app.preview_button.invoke()
+        elif action == 'timer':
+            callback, _ = app.window.tk.call('after', 'info', app.preview_timer)
+            app.window.tk.call(callback)
+        else:
+            app.scenario.set('过期数据')
+        assert not app.audio_ready and app.preview_timer is None
+    assert len(stops) == 3

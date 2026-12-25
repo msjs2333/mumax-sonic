@@ -115,7 +115,9 @@ def test_missing_directory_can_appear_after_attachment_starts(tmp_path):
     output = tmp_path / "late" / "out"
     attachment = _attach(output).start()
     try:
-        _wait_for(attachment, lambda s: s["state"] == "waiting")
+        # Wait for the first directory poll, not the transient startup state.
+        missing = _wait_for(attachment, lambda s: s["state"] == "invalid")
+        assert "waiting to reconnect" in missing["reason"]
         _frame(output, 0)
         current = _wait_for(attachment, lambda s: s["state"] == "current")
         assert current["attachment"]["directory"] == str(output.resolve())
